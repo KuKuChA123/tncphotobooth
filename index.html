@@ -205,7 +205,7 @@
         overflow: hidden;
         background: #111;
       }
-      .cam video {
+      .cam canvas {
         width: 100%;
         height: 100%;
         object-fit: cover;
@@ -315,7 +315,9 @@
         border-radius: 999px;
         display: none;
         pointer-events: none;
-        white-space: nowrap;
+        width: max-content;
+        max-width: 92%;
+        text-align: center;
       }
 
       /* ===== 5. Filter chips ===== */
@@ -699,14 +701,14 @@
         <!-- Left: camera, filters, controls -->
         <section class="card cardL">
           <div class="cam">
-            <video id="vid" playsinline muted autoplay></video>
+            <canvas id="view" width="1024" height="680" aria-label="Live view from the Sony A6400"></canvas>
             <div class="tint" id="tint"></div>
             <i class="cb a"></i><i class="cb b"></i><i class="cb c"></i><i class="cb d"></i>
             <div class="shots" id="dots"><b></b><b></b><b></b><b></b></div>
             <div class="count" id="count"></div>
             <div class="flash" id="flash"></div>
             <div class="tip" id="tip">Click a photo on the strip to retake it</div>
-            <div class="msg" id="msg">Starting camera…</div>
+            <div class="msg" id="msg">Press “Camera setup” to connect your Sony A6400.</div>
           </div>
           <h2>Pick your filter</h2>
           <div class="chips" id="chips"></div>
@@ -716,7 +718,7 @@
               >Upload instead<input type="file" id="up" accept="image/*" multiple
             /></label>
             <div class="two">
-              <button class="btn alt sm" id="dcb">Digicam setup</button
+              <button class="btn alt sm" id="dcb">Camera setup</button
               ><button class="btn alt sm" id="stb">Settings</button>
             </div>
           </div>
@@ -741,37 +743,19 @@
       </main>
     </div>
 
-    <!-- Dialog: digicam setup -->
+    <!-- Dialog: camera setup -->
     <dialog id="dcam">
       <div class="dc">
-        <h2>Digicam setup</h2>
+        <h2>Sony A6400 setup</h2>
         <p>
-          Plug your camera into the laptop with its USB cable, then try one of the two ways below. The normal
-          webcam keeps working if neither one does.
+          On the camera, set USB Connection to PC Remote and turn Ctrl w/ Smartphone off. Plug it into the
+          laptop with a USB data cable, turn it on, then press Connect and pick the camera from the list.
         </p>
-        <h3>Webcam mode</h3>
-        <p>
-          For cameras with a USB webcam mode, or any camera connected through an HDMI capture card. It becomes
-          the live preview and the countdown works as usual.
-        </p>
-        <select id="devsel"></select>
         <div class="acts">
-          <button class="btn sm" id="devgo">Use this camera</button
-          ><button class="btn alt sm" id="devref">Refresh list</button>
+          <button class="btn sm" id="devgo">Connect camera</button
+          ><button class="btn alt sm" id="devstop">Disconnect</button>
         </div>
         <div class="st" id="dst"></div>
-        <h3>Photo folder mode</h3>
-        <p>
-          For cameras that save photos to the laptop through their own software (Canon EOS Utility, Sony
-          Imaging Edge, digiCamControl and similar). Choose the folder those photos land in. Photos you shoot
-          with the camera’s own shutter appear in the next empty slot. Works in Chrome and Edge with JPEG or
-          PNG files.
-        </p>
-        <div class="acts">
-          <button class="btn sm" id="foldgo">Choose folder</button
-          ><button class="btn alt sm" id="foldstop">Stop watching</button>
-        </div>
-        <div class="st" id="fst"></div>
         <label class="mir"
           ><input type="checkbox" id="mir" checked /> Mirror the preview and photos (selfie style)</label
         >
@@ -836,7 +820,7 @@
       ];
 
       /* ---------- Page elements and state ---------- */
-      const vid = $("vid");
+      const view = $("view");
       const strip = $("strip");
       const ctx = strip.getContext("2d");
       const SLOT = { x: 40, y: 40, w: 560, h: 420, gap: 20 };
@@ -844,7 +828,9 @@
       const photos = [null, null, null, null];
       let filter = FILTERS[0];
       let frame = PLAIN[0];
-      let stream = null;
+      let camera = null; // the connected Sony camera
+      let connecting = false;
+      let capturing = false; // live view pauses while a photo is taken
       let busy = false; // true while a countdown or photo import is running
       let saved = true; // false while the strip has unsaved photos
       let flashSlot = -1; // slot currently being retaken
@@ -953,13 +939,13 @@
         clearTimeout(noteTimer);
         tip.textContent = message;
         tip.style.display = "block";
-        noteTimer = setTimeout(refresh, 4000);
+        noteTimer = setTimeout(refresh, 7000);
       }
 
       function refresh() {
         const filled = photos.filter(Boolean).length;
         const full = filled === 4;
-        $("go").disabled = busy || !stream;
+        $("go").disabled = busy || !camera;
         $("up").disabled = busy;
         $("dcb").disabled = busy;
         $("dl").disabled = busy || !full;
@@ -1011,65 +997,393 @@
         return photo;
       }
 
-      /* ---------- Camera ---------- */
+      /* ---------- Sony A6400 over USB (WebUSB + Sony "PC Remote" commands) ---------- */
+      const SONY = {
+        vendor: 0x054c,
+        // PTP operations
+        openSession: 0x1002,
+        closeSession: 0x1003,
+        getObject: 0x1009,
+        connect: 0x9201,
+        deviceInfo: 0x9202,
+        control: 0x9207,
+        allProps: 0x9209,
+        // Sony codes
+        halfPress: 0xd2c1,
+        fullPress: 0xd2c2,
+        photoWaiting: 0xd215,
+        photoHandle: 0xffffc001,
+        liveHandle: 0xffffc002,
+        ok: 0x2001,
+        sessionOpen: 0x201e,
+      };
+
+      const withTimeout = (promise, ms) =>
+        new Promise((done, fail) => {
+          const timer = setTimeout(() => fail(new Error("The camera stopped answering.")), ms);
+          promise.then(done, fail).finally(() => clearTimeout(timer));
+        });
+
+      class SonyCamera {
+        constructor(device) {
+          this.device = device;
+          this.id = 0;
+          this.rx = new Uint8Array(0); // received bytes not yet used
+          this.queue = Promise.resolve(); // one USB command at a time
+          this.alive = false;
+        }
+
+        async open() {
+          const d = this.device;
+          await d.open();
+          if (!d.configuration) await d.selectConfiguration(1);
+          let found;
+          for (const face of d.configuration.interfaces) {
+            const ends = face.alternate.endpoints;
+            const input = ends.find((e) => e.type === "bulk" && e.direction === "in");
+            const output = ends.find((e) => e.type === "bulk" && e.direction === "out");
+            if (input && output) found = { number: face.interfaceNumber, input, output };
+          }
+          if (!found) throw new Error("Set the camera’s USB Connection to PC Remote, then reconnect the cable.");
+          await d.claimInterface(found.number);
+          this.input = found.input.endpointNumber;
+          this.output = found.output.endpointNumber;
+          this.packet = found.input.packetSize;
+          await d.clearHalt("in", this.input).catch(() => {});
+          await d.clearHalt("out", this.output).catch(() => {});
+          this.alive = true;
+
+          let reply = await this.command(SONY.openSession, [1], { id: 0 });
+          if (reply.code === SONY.sessionOpen) {
+            // Left over from a page that was reloaded: close it and start clean
+            await this.command(SONY.closeSession);
+            this.id = 0;
+            reply = await this.command(SONY.openSession, [1], { id: 0 });
+          }
+          this.check(reply, "open a session");
+
+          // Sony handshake that unlocks remote shooting and live view
+          this.check(await this.command(SONY.connect, [1, 0, 0]), "start the handshake");
+          this.check(await this.command(SONY.connect, [2, 0, 0]), "continue the handshake");
+          let ready = false;
+          for (let attempt = 0; attempt < 20 && !ready; attempt++) {
+            const info = await this.command(SONY.deviceInfo, [0xc8]);
+            ready = info.code === SONY.ok && info.data.length > 2;
+            if (!ready) await wait(150);
+          }
+          if (!ready) throw new Error("The camera did not accept remote control. Turn it off and on, then try again.");
+          this.check(await this.command(SONY.connect, [3, 0, 0]), "finish the handshake");
+
+          // The first shutter command can be slow, so send a half press now
+          await wait(1000);
+          await this.button(SONY.halfPress, true);
+          await wait(200);
+          await this.button(SONY.halfPress, false);
+        }
+
+        check(reply, step) {
+          if (reply.code !== SONY.ok) {
+            throw new Error(`Camera could not ${step} (code 0x${reply.code.toString(16)}).`);
+          }
+          return reply;
+        }
+
+        // Run one command: send it, collect any data, return the camera's reply code
+        command(code, params = [], options = {}) {
+          const job = this.queue.then(() => this.transfer(code, params, options));
+          this.queue = job.catch(() => {});
+          return job;
+        }
+
+        async transfer(code, params, { data, id }) {
+          if (!this.alive) throw new Error("Camera is not connected.");
+          const txn = id ?? ++this.id;
+          try {
+            const head = new DataView(new ArrayBuffer(12 + params.length * 4));
+            head.setUint32(0, head.byteLength, true);
+            head.setUint16(4, 1, true); // command
+            head.setUint16(6, code, true);
+            head.setUint32(8, txn, true);
+            params.forEach((p, i) => head.setUint32(12 + i * 4, p, true));
+            await this.send(head.buffer);
+
+            if (data) {
+              const out = new Uint8Array(12 + data.length);
+              const view = new DataView(out.buffer);
+              view.setUint32(0, out.length, true);
+              view.setUint16(4, 2, true); // data
+              view.setUint16(6, code, true);
+              view.setUint32(8, txn, true);
+              out.set(data, 12);
+              await this.send(out);
+            }
+
+            let received = new Uint8Array(0);
+            for (;;) {
+              const block = await this.readBlock();
+              if (block.id !== txn) continue; // stale reply from an earlier command
+              if (block.type === 2) received = block.body;
+              if (block.type === 3) return { code: block.code, data: received };
+            }
+          } catch (error) {
+            this.close(); // the USB conversation is out of step, so reconnect
+            throw error;
+          }
+        }
+
+        async send(bytes) {
+          const result = await withTimeout(this.device.transferOut(this.output, bytes), 5000);
+          if (result.status !== "ok") throw new Error("Could not send to the camera.");
+        }
+
+        async receive(length) {
+          const result = await withTimeout(this.device.transferIn(this.input, length), 15000);
+          if (result.status !== "ok") throw new Error("Could not read from the camera.");
+          return new Uint8Array(result.data.buffer, result.data.byteOffset, result.data.byteLength);
+        }
+
+        // Read one complete PTP block (data or response), however many USB reads it takes
+        async readBlock() {
+          let first = this.rx;
+          while (first.length < 12) first = join([first, await this.receive(512 * 1024)]);
+          const length = new DataView(first.buffer, first.byteOffset).getUint32(0, true);
+          if (length < 12 || length > 100 * 1024 * 1024) throw new Error("Unexpected data from the camera.");
+          const parts = [first];
+          let have = first.length;
+          while (have < length) {
+            const want = Math.ceil(Math.min(length - have, 1024 * 1024) / this.packet) * this.packet;
+            const part = await this.receive(want);
+            parts.push(part);
+            have += part.length;
+          }
+          const all = join(parts);
+          this.rx = all.slice(length);
+          const view = new DataView(all.buffer, all.byteOffset);
+          return {
+            type: view.getUint16(4, true),
+            code: view.getUint16(6, true),
+            id: view.getUint32(8, true),
+            body: all.subarray(12, length),
+          };
+        }
+
+        async button(control, down) {
+          const value = new Uint8Array([down ? 2 : 1, 0]);
+          this.check(await this.command(SONY.control, [control], { data: value }), "press the shutter");
+        }
+
+        // One live view frame as a JPEG blob, or null if none is ready
+        async liveFrame() {
+          const reply = await this.command(SONY.getObject, [SONY.liveHandle]);
+          if (reply.code !== SONY.ok || reply.data.length < 8) return null;
+          const view = new DataView(reply.data.buffer, reply.data.byteOffset);
+          const start = view.getUint32(0, true);
+          const size = view.getUint32(4, true);
+          if (!size || start + size > reply.data.length) return null;
+          const jpeg = reply.data.slice(start, start + size);
+          return jpeg[0] === 0xff && jpeg[1] === 0xd8 ? new Blob([jpeg], { type: "image/jpeg" }) : null;
+        }
+
+        // True when the camera is holding a photo for the laptop
+        async photoWaiting() {
+          const reply = await this.command(SONY.allProps);
+          if (reply.code !== SONY.ok) return false;
+          const b = reply.data;
+          // Property record: code(2) type(2) flags(2) default(2) current(2)
+          for (let i = 0; i + 10 <= b.length; i++) {
+            if (b[i] === 0x15 && b[i + 1] === 0xd2 && b[i + 2] === 0x04 && b[i + 3] === 0x00) {
+              return (b[i + 8] | (b[i + 9] << 8)) >= 0x8000;
+            }
+          }
+          return false;
+        }
+
+        // Download everything waiting; returns the first JPEG (or null)
+        async download() {
+          let jpeg = null;
+          for (let n = 0; n < 4 && (await this.photoWaiting()); n++) {
+            const reply = this.check(await this.command(SONY.getObject, [SONY.photoHandle]), "send the photo");
+            if (!jpeg && reply.data[0] === 0xff && reply.data[1] === 0xd8) {
+              jpeg = new Blob([reply.data], { type: "image/jpeg" });
+            }
+          }
+          return jpeg;
+        }
+
+        // Press the shutter and bring the full photo back to the laptop
+        async takePhoto(onShutter) {
+          await this.download(); // clear out any older photo first
+          try {
+            await this.button(SONY.halfPress, true);
+            await wait(500); // time to focus
+            await this.button(SONY.fullPress, true);
+            onShutter?.();
+            await wait(300);
+          } finally {
+            if (this.alive) {
+              await this.button(SONY.fullPress, false);
+              await this.button(SONY.halfPress, false);
+            }
+          }
+          const deadline = Date.now() + 15000;
+          while (Date.now() < deadline) {
+            if (await this.photoWaiting()) {
+              const photo = await this.download();
+              if (photo) return photo;
+              throw new Error("No JPEG received. Set the camera’s File Format to JPEG.");
+            }
+            await wait(200);
+          }
+          throw new Error("The camera took no photo. Check focus, the memory card and Still Img. Save Dest.");
+        }
+
+        close() {
+          if (!this.alive) return;
+          this.alive = false;
+          this.device.close().catch(() => {});
+          this.onclose?.();
+        }
+      }
+
+      function join(parts) {
+        if (parts.length === 1) return parts[0];
+        const out = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));
+        let at = 0;
+        for (const p of parts) {
+          out.set(p, at);
+          at += p.length;
+        }
+        return out;
+      }
+
+      /* ---------- Camera connection and live preview ---------- */
       function camMessage(message) {
         $("msg").textContent = message;
         $("msg").style.display = message ? "grid" : "none";
       }
 
-      function applyMirror() {
-        vid.style.transform = $("mir").checked ? "scaleX(-1)" : "none";
+      function status(message) {
+        $("dst").textContent = message;
       }
 
-      async function startCamera(deviceId) {
-        if (!navigator.mediaDevices?.getUserMedia) {
-          camMessage("This browser cannot open the camera here. Use Chrome or Edge, or “Upload instead”.");
-          return false;
-        }
-        const size = { width: { ideal: 1920 }, height: { ideal: 1440 } };
+      function applyMirror() {
+        view.style.transform = $("mir").checked ? "scaleX(-1)" : "none";
+      }
+
+      async function connectCamera(device) {
+        if (connecting || camera) return;
+        connecting = true;
+        $("devgo").disabled = true;
+        camMessage("Connecting to the Sony A6400…");
+        status("Connecting…");
+        const next = new SonyCamera(device);
         try {
-          const next = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: deviceId ? { ...size, deviceId: { exact: deviceId } } : size,
-          });
-          const previous = stream;
-          vid.srcObject = next;
-          await vid.play();
-          previous?.getTracks().forEach((t) => t.stop());
-          stream = next;
-          next.getVideoTracks()[0].onended = () => {
-            if (stream !== next) return;
-            stream = null;
-            camMessage("Camera disconnected. Reconnect it, then choose it in Digicam setup.");
-            refresh();
-          };
-          camMessage("");
-          refresh();
-          return true;
+          await next.open();
+          camera = next;
+          next.onclose = () => cameraLost(next);
+          camMessage("Waiting for live view…");
+          status("Camera connected.");
+          preview(next);
         } catch (error) {
-          if (stream) {
-            vid.srcObject = stream;
-            vid.play().catch(() => {});
-          } else {
-            camMessage(
-              error.name === "NotAllowedError"
-                ? "Camera blocked. Allow camera access in the address bar, then reload. You can also use “Upload instead”."
-                : "No camera available. Close other apps using it, check Digicam setup, or use “Upload instead”.",
-            );
+          next.close();
+          device.close().catch(() => {});
+          const blocked = ["SecurityError", "NetworkError", "NotFoundError"].includes(error.name);
+          const message = blocked
+            ? "Cannot open the camera. Check the WinUSB driver step and close Imaging Edge or other camera apps."
+            : error.message;
+          camMessage(message);
+          status(message);
+        }
+        connecting = false;
+        $("devgo").disabled = false;
+        refresh();
+      }
+
+      function cameraLost(lost) {
+        if (camera !== lost) return;
+        camera = null;
+        view.getContext("2d").clearRect(0, 0, view.width, view.height);
+        camMessage("Camera disconnected. Check that it is on, replug the cable, then press “Camera setup”.");
+        status("Camera disconnected.");
+        refresh();
+      }
+
+      async function preview(current) {
+        const c = view.getContext("2d");
+        while (camera === current && current.alive) {
+          try {
+            if (capturing) {
+              await wait(100);
+              continue;
+            }
+            const frameBlob = await current.liveFrame();
+            if (!frameBlob) {
+              await wait(100);
+              continue;
+            }
+            const bitmap = await createImageBitmap(frameBlob);
+            if (view.width !== bitmap.width || view.height !== bitmap.height) {
+              view.width = bitmap.width;
+              view.height = bitmap.height;
+            }
+            c.drawImage(bitmap, 0, 0);
+            bitmap.close();
+            camMessage("");
+            await wait(30);
+          } catch {
+            await wait(200); // a lost connection ends the loop through current.alive
           }
-          refresh();
-          return false;
         }
       }
+
+      async function chooseCamera() {
+        if (!navigator.usb) {
+          status("This browser cannot use USB. Open this page in Chrome or Edge on the laptop.");
+          return;
+        }
+        if (camera) {
+          status("Camera is already connected.");
+          return;
+        }
+        try {
+          const device = await navigator.usb.requestDevice({ filters: [{ vendorId: SONY.vendor }] });
+          await connectCamera(device);
+        } catch (error) {
+          status(
+            error.name === "NotFoundError"
+              ? "No camera chosen. Check the cable and that the camera is on."
+              : "Could not open the camera chooser.",
+          );
+        }
+      }
+
+      // Reconnect by itself to a camera that was allowed before
+      async function autoConnect() {
+        if (!navigator.usb) {
+          camMessage("Open this page in Chrome or Edge to use the Sony A6400.");
+          return;
+        }
+        const device = (await navigator.usb.getDevices()).find((d) => d.vendorId === SONY.vendor);
+        if (device) connectCamera(device);
+      }
+
+      navigator.usb?.addEventListener("connect", (event) => {
+        if (event.device.vendorId === SONY.vendor) setTimeout(() => connectCamera(event.device), 1500);
+      });
+      navigator.usb?.addEventListener("disconnect", (event) => {
+        if (camera?.device === event.device) camera.close();
+      });
+      window.addEventListener("pagehide", () => camera?.device.close().catch(() => {}));
 
       /* ---------- Countdown and shooting ---------- */
       async function shoot(slots) {
-        if (busy || !stream) return;
+        if (busy || !camera) return;
         busy = true;
         refresh();
         $("go").textContent = "Smile!";
+        let problem = "";
         for (const i of slots) {
-          if (!stream) break;
+          if (!camera) break;
           flashSlot = i;
           draw();
           for (let n = 3; n > 0; n--) {
@@ -1077,11 +1391,21 @@
             await wait(1000);
           }
           $("count").textContent = "";
-          if (!stream || !vid.videoWidth) break;
-          setPhoto(i, toPhoto(vid, vid.videoWidth, vid.videoHeight, $("mir").checked));
-          $("flash").classList.add("on");
-          await wait(90);
-          $("flash").classList.remove("on");
+          if (!camera) break;
+          try {
+            capturing = true;
+            const file = await camera.takePhoto(async () => {
+              $("flash").classList.add("on");
+              await wait(90);
+              $("flash").classList.remove("on");
+            });
+            setPhoto(i, await fileToPhoto(file, $("mir").checked));
+          } catch (error) {
+            problem = error.message;
+            break;
+          } finally {
+            capturing = false;
+          }
           flashSlot = -1;
           refresh();
           await wait(900);
@@ -1090,6 +1414,7 @@
         busy = false;
         $("go").textContent = "Start photos";
         refresh();
+        if (problem) note(problem);
       }
 
       $("go").onclick = () => {
@@ -1156,12 +1481,8 @@
         const y = ((event.clientY - box.top) / box.height) * strip.height;
         const i = [0, 1, 2, 3].find((n) => y >= slotY(n) && y <= slotY(n) + SLOT.h);
         if (i === undefined || x < SLOT.x || x > SLOT.x + SLOT.w) return;
-        if (stream) {
-          if (photos[i]) shoot([i]);
-        } else if (watchTimer && photos[i]) {
-          photos[i] = null;
-          refresh();
-          note("Slot cleared. Take the next photo with your camera.");
+        if (camera && photos[i]) {
+          shoot([i]);
         } else {
           uploadSlot = i;
           $("up1").click();
@@ -1196,7 +1517,7 @@
         chip.onclick = () => {
           filter = item;
           [...$("chips").children].forEach((c) => c.setAttribute("aria-pressed", c === chip));
-          vid.style.filter = item[1];
+          view.style.filter = item[1];
           $("tint").style.background = item[2];
           draw();
         };
@@ -1248,103 +1569,15 @@
       };
       $("setdone").onclick = () => $("setd").close();
 
-      /* ---------- Digicam setup: webcam mode ---------- */
-      async function listCameras() {
-        try {
-          const cameras = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
-          const current = stream?.getVideoTracks()[0].getSettings().deviceId;
-          $("devsel").replaceChildren(
-            ...cameras.map(
-              (d, i) => new Option(d.label || `Camera ${i + 1}`, d.deviceId, false, d.deviceId === current),
-            ),
-          );
-          $("dst").textContent = cameras.length ? `${cameras.length} camera(s) found.` : "No cameras found.";
-        } catch {
-          $("dst").textContent = "This browser cannot list cameras here.";
-        }
-      }
+      /* ---------- Camera setup dialog ---------- */
       $("dcb").onclick = () => {
+        status(camera ? "Camera connected." : "Not connected.");
         $("dcam").showModal();
-        listCameras();
       };
-      $("devref").onclick = listCameras;
-      $("devgo").onclick = async () => {
-        $("dst").textContent = "Connecting…";
-        const ok = await startCamera($("devsel").value);
-        $("dst").textContent = ok ? "Camera connected." : "Could not open that camera.";
-      };
+      $("devgo").onclick = chooseCamera;
+      $("devstop").onclick = () => camera?.close();
       $("mir").onchange = applyMirror;
       $("dclose").onclick = () => $("dcam").close();
-
-      /* ---------- Digicam setup: photo folder mode ---------- */
-      let watchTimer = null;
-      let watchRun = 0;
-
-      function stopWatching(message) {
-        clearTimeout(watchTimer);
-        watchTimer = null;
-        watchRun++;
-        $("fst").textContent = message;
-      }
-
-      async function listPhotos(folder) {
-        const files = [];
-        for await (const entry of folder.values()) {
-          if (entry.kind === "file" && /\.(jpe?g|png)$/i.test(entry.name)) files.push(await entry.getFile());
-        }
-        return files.sort((a, b) => a.lastModified - b.lastModified || a.name.localeCompare(b.name));
-      }
-
-      $("foldgo").onclick = async () => {
-        if (!window.showDirectoryPicker) {
-          $("fst").textContent = "Folder mode needs Chrome or Edge on a computer.";
-          return;
-        }
-        try {
-          const folder = await window.showDirectoryPicker();
-          stopWatching("Reading folder…");
-          const run = watchRun;
-          const seen = new Set((await listPhotos(folder)).map((f) => f.name)); // skip old photos
-          const sizes = new Map();
-          const check = async () => {
-            try {
-              for (const file of await listPhotos(folder)) {
-                if (run !== watchRun || busy) break;
-                if (seen.has(file.name)) continue;
-                // Wait until the file stops growing, so half-copied photos are not read
-                if (!file.size || sizes.get(file.name) !== file.size) {
-                  sizes.set(file.name, file.size);
-                  continue;
-                }
-                const slot = photos.findIndex((p) => !p);
-                if (slot < 0) {
-                  seen.add(file.name);
-                  $("fst").textContent = "Strip is full. Save it, then press Retake to start the next one.";
-                  continue;
-                }
-                try {
-                  const photo = await fileToPhoto(file, $("mir").checked);
-                  if (run !== watchRun || busy) break;
-                  setPhoto(slot, photo);
-                  seen.add(file.name);
-                  $("fst").textContent = `Added ${file.name}`;
-                  refresh();
-                } catch {
-                  sizes.delete(file.name); // try again on a later check
-                }
-              }
-            } catch {
-              if (run === watchRun) stopWatching("Lost access to the folder. Choose it again.");
-            }
-            if (run === watchRun) watchTimer = setTimeout(check, 1000);
-          };
-          watchTimer = setTimeout(check, 1000);
-          $("fst").textContent = `Watching “${folder.name}”. Take a photo with your camera.`;
-        } catch (error) {
-          if (error.name !== "AbortError") $("fst").textContent = "Could not open that folder.";
-        }
-      };
-      $("foldstop").onclick = () => stopWatching("Stopped watching.");
 
       /* ---------- Start ---------- */
       window.addEventListener("beforeunload", (event) => {
@@ -1355,7 +1588,7 @@
       document.fonts?.load("600 60px Fraunces").then(draw, () => {});
       document.fonts?.load("800 30px Nunito").then(draw, () => {});
       document.fonts?.ready.then(draw);
-      startCamera();
+      autoConnect();
     </script>
   </body>
 </html>
